@@ -5,6 +5,10 @@
 #include "static_switch.h"
 #include "hip_kernel_launch.h"
 
+#include <ATen/hip/HIPContext.h>
+#include <cstdlib>
+#include <string_view>
+
 namespace FLA_NAMESPACE {
 
 static inline int ceildiv(const int a, const int b)
@@ -47,6 +51,28 @@ void launch_chunk_fwd_o_demo(ChunkFwdOParams &params, hipStream_t stream)
                         ? launch_params.H
                         : launch_params.N * launch_params.H);
     };
+
+    if constexpr (!UseSafeExp && std::is_same_v<Element, ck_tile::bf16_t>) {
+        // Only the indexed varlen path can use this mapping. Keep the
+        // single-sequence full/tail split and the generic strides intact.
+        if (params.is_varlen && params.use_chunk_indices && params.N > 1 &&
+            params.grid_y <= 65535 && params.H == 32 && params.Hg == 16 &&
+            params.K == BK && params.V == 128 && params.BT == BT &&
+            params.use_g && !params.use_g_gamma && !params.use_exp2) {
+            const char *flag = std::getenv("AITER_GFX936_GDN_GROUP_HEADS");
+            if (flag && std::string_view(flag) == "1" &&
+                std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+                    .substr(0, 6) == "gfx936") {
+                params.chunk_start = 0;
+                const dim3 grid(ceildiv(params.V, BV), params.H, params.grid_y);
+                aiter::launch_kernel(aiter::launch_policy::fla,
+                    (chunk_fwd_o_demo_kernel<Element, true, false, false,
+                                             true, true, false, false, false, true>),
+                    grid, block, smem_size, stream, params);
+                return;
+            }
+        }
+    }
 
     if (!params.is_varlen && !params.use_chunk_indices) {
         const int full_chunks = params.T / BT;

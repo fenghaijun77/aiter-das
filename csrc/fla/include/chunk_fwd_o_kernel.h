@@ -1059,7 +1059,7 @@ private:
 
 template <typename Element, bool UseG, bool UseGGamma, bool UseExp2,
           bool IsVarlen, bool UseChunkIndices, bool SingleSeqVarlen,
-          bool UseSafeExp, bool FullChunk>
+          bool UseSafeExp, bool FullChunk, bool GroupHeads = false>
 __global__ __launch_bounds__(256)
 void chunk_fwd_o_demo_kernel(const ChunkFwdOParams params)
 {
@@ -1080,8 +1080,10 @@ void chunk_fwd_o_demo_kernel(const ChunkFwdOParams params)
     const int lane_group = lane_id >> 4;
 
     const int v_group = blockIdx.x;
-    const int chunk_grid = blockIdx.y;
-    const int z = blockIdx.z;
+    // Indexed varlen chunks are independent. Grouping heads keeps adjacent
+    // CTAs on the same rows and pairs heads that share Q/K.
+    const int chunk_grid = GroupHeads ? blockIdx.z : blockIdx.y;
+    const int z = GroupHeads ? blockIdx.y : blockIdx.z;
 
     const ChunkFwdOBlockInfo<IsVarlen, UseChunkIndices, SingleSeqVarlen,
                              FullChunk> binfo(
