@@ -4930,8 +4930,10 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                 and gemm1_alpha is None and gemm1_limit is None):
             gate_up = intermediate_cache1.view(-1, N)
             quantized = None
-            if (use_int8_w4a8 and block_shape is None and curr_a2_scale is None
-                    and _w4a8_silu_quant is not None):
+            if (_w4a8_silu_quant is not None and use_int8_w4a8
+                    and top_k_num == 8 and N == 1024 and model_dim == 2048 and E == 256
+                    and block_shape is None and curr_a2_scale is None
+                    and expert_map is None and compute_dtype == torch.bfloat16):
                 quantized = _w4a8_silu_quant(gate_up, intermediate_cache2)
             if quantized is None:
                 moe_c_silu_and_mul(intermediate_cache2, gate_up)
