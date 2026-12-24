@@ -9,6 +9,75 @@
 #include "moe_wna16_utils.h"
 #include "moe_w4a8_opt.h"
 
+#include <cstdlib>
+#include <cstring>
+#include "moe_w4a8_gfx936.h"
+
+// Restrict this specialization to the contiguous top-8 channelwise Marlin
+// layout. Other weights, tuning modes and graph capture keep the kernel map.
+static bool try_gfx936_prefill(
+    const GemmParams_w4a8<char, bhalf_t>& p,
+    const torch::Tensor& x, const torch::Tensor& w, const torch::Tensor& y,
+    const torch::Tensor& sx, const torch::Tensor& sw,
+    const std::optional<torch::Tensor>& prob, const torch::Tensor& ids,
+    const torch::Tensor& experts, const torch::Tensor& count, int64_t mode) {
+  if (y.dim() != 3 || y.size(0) < 8192 || y.size(0) > 32768 ||
+      y.size(1) != 8 || p.real_topk != 8) {
+    return false;
+  }
+  const char* flag = std::getenv("AITER_GFX936_W4A8_PREFILL");
+  if (!flag || std::strcmp(flag, "1") != 0) return false;
+  const bool up = !prob.has_value();
+  const auto rows = y.size(0);
+  const int channels = up ? 1024 : 2048;
+  const int k = up ? 2048 : 512;
+  int bm;
+  if (up) {
+    if (mode == 11204102 || mode == 11204104) bm = 64;
+    else if (mode == 11202102 || mode == 11202104) bm = 32;
+    else return false;
+  } else {
+    if (mode == 21004104) bm = 64;
+    else if (mode == 21102202) bm = 32;
+    else return false;
+  }
+  auto aligned = [&](const torch::Tensor& t) {
+    return t.is_cuda() && t.device() == x.device() && t.is_contiguous() &&
+           reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+  };
+  if (p.top_k != (up ? 8 : 1) || y.size(2) != channels ||
+      x.dim() != 2 || x.size(0) != (up ? rows : rows * 8) || x.size(1) != k ||
+      w.dim() != 3 || w.size(0) != 256 || w.size(1) != channels || w.size(2) != k / 2 ||
+      sx.numel() != x.size(0) || sw.numel() != 256 * channels ||
+      sx.scalar_type() != at::kFloat || sw.scalar_type() != at::kFloat ||
+      ids.dim() != 1 || ids.numel() < rows * 8 || count.numel() != 1 ||
+      experts.numel() * bm < ids.numel() ||
+      !aligned(x) || !aligned(w) || !aligned(y) || !aligned(sx) || !aligned(sw) ||
+      !aligned(ids) || !aligned(experts) || !aligned(count) ||
+      (!up && (!aligned(*prob) || prob->numel() != rows * 8))) {
+    return false;
+  }
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  if (std::strncmp(props->gcnArchName, "gfx936", 6) != 0 ||
+      (props->gcnArchName[6] && props->gcnArchName[6] != ':')) {
+    return false;
+  }
+  hipStream_t stream = at::cuda::getCurrentHIPStream();
+  hipStreamCaptureStatus status;
+  if (hipStreamIsCapturing(stream, &status) != hipSuccess ||
+      status != hipStreamCaptureStatusNone) {
+    return false;
+  }
+  if (bm == 64) {
+    moe_w4a8_gfx936::launch<64>(p, stream);
+  } else {
+    moe_w4a8_gfx936::launch<32>(p, stream);
+  }
+  const auto error = hipGetLastError();
+  TORCH_CHECK(error == hipSuccess, "gfx936 W4A8 launch: ", hipGetErrorString(error));
+  return true;
+}
+
 template <typename scalar_t>
 static inline bool dispatch_w4a8_kernel_map(
     const std::unordered_map<int, KernelFunc_w4a8<scalar_t>>& kernel_map,
@@ -114,6 +183,13 @@ static void moe_c_moe_gemm_marlin_w4a8_impl(
       num_tokens_post_pad,
       top_k,
       delta);
+
+  if constexpr (std::is_same_v<scalar_t, bhalf_t>) {
+    if (try_gfx936_prefill(params, input, b_qweight, output, a_scale, b_scale,
+                           topk_weights, sorted_token_ids, expert_ids, num_tokens_post_pad, mode)) {
+      return;
+    }
+  }
 
   bool launched = false;
   if (first_stage) {

@@ -4425,6 +4425,22 @@ def fused_experts_impl_channelwise_w8a8(hidden_states: torch.Tensor,
         return out_hidden_states
 
 
+_w4a8_silu_quant = None
+
+
+def register_w4a8_silu_quant(fn: Optional[Callable]) -> None:
+    """Register a process-local channelwise Marlin SiLU + INT8 implementation.
+
+    Called once per chunk with the flattened gate/up and BF16 scratch tensors.
+    Return (INT8 input, FP32 row scales) or None for the standard two stages.
+    Register before graph capture. Passing None restores the built-in path.
+    """
+    global _w4a8_silu_quant
+    if fn is not None and not callable(fn):
+        raise TypeError("W4A8 SiLU quantizer must be callable or None")
+    _w4a8_silu_quant = fn
+
+
 def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                     w1: torch.Tensor,
                     w2: torch.Tensor,
@@ -4876,6 +4892,8 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                 block_shape=block_shape,
                                 real_size_k=fp8_original_k if use_fp8_w8a8 else None)
 
+        # Keep the original scratch allocation for subsequent chunks.
+        down_input = intermediate_cache2
         if fuse_silu:
             pass  # GEMM1 wrote the activated intermediate directly.
         elif use_fused_silu_quant_fp8:
@@ -4910,8 +4928,15 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
             curr_a2_scale = fused_a2_scale
         elif (activation == "silu" and is_gated
                 and gemm1_alpha is None and gemm1_limit is None):
-            moe_c_silu_and_mul(
-                intermediate_cache2, intermediate_cache1.view(-1, N))
+            gate_up = intermediate_cache1.view(-1, N)
+            quantized = None
+            if (use_int8_w4a8 and block_shape is None and curr_a2_scale is None
+                    and _w4a8_silu_quant is not None):
+                quantized = _w4a8_silu_quant(gate_up, intermediate_cache2)
+            if quantized is None:
+                moe_c_silu_and_mul(intermediate_cache2, gate_up)
+            else:
+                down_input, curr_a2_scale = quantized
 
         elif activation == "situ":
                 moe_c_situ_glu(
@@ -4949,7 +4974,7 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
         if gemm2_routing is not None:
             sorted_token_ids_for_gemm2, expert_ids, num_tokens_post_padded = gemm2_routing
 
-        invoke_fused_moe_kernel_marlin(intermediate_cache2,
+        invoke_fused_moe_kernel_marlin(down_input,
                                 w2,
                                 intermediate_cache3,
                                 curr_a2_scale,
